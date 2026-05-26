@@ -1,0 +1,213 @@
+# ============================================================================
+# Code Migration Pipeline Configuration
+# Real-world example: Microsoft C codebase → Rust
+# ============================================================================
+
+project:
+  name: "windows-networking-stack"
+  description: "Migration of Windows network driver components from C to Rust"
+  source_language: "c"
+  target_language: "rust"
+  
+source:
+  root: "./src/c-source"
+  extensions: [".c", ".h", ".inl"]
+  exclude_patterns:
+    - "**/test/**"
+    - "**/vendor/**"
+    - "**/third_party/**"
+    - "**/.git/**"
+    - "**/build/**"
+  # Modules to prioritize (start with these)
+  priority_modules:
+    - "utils/string_helpers"      # Simple, no dependencies
+    - "utils/hash_table"          # Self-contained data structure
+    - "crypto/sha256"             # Pure computation, easy to validate
+  # Modules to skip (keep in C)
+  skip_modules:
+    - "drivers/legacy_hw"         # Hardware-specific, not worth migrating
+    - "compat/win95_shim"         # Deprecated, will be removed
+
+target:
+  root: "./src/rust-output"
+  rust_edition: "2024"
+  # Crate organization
+  workspace: true
+  crate_prefix: "win_net"        # e.g., win_net_crypto, win_net_utils
+
+# ============================================================================
+# Pipeline Configuration
+# ============================================================================
+
+pipeline:
+  # Concurrency settings
+  max_concurrent_agents: 10       # Limit parallel LLM calls
+  max_retries_per_unit: 3         # Translation retry attempts
+  checkpoint_interval_seconds: 60  # State persistence frequency
+  
+  # Quality gates
+  human_review_threshold: 0.75    # Complexity score triggering human review
+  performance_regression_limit: 0.05  # Max 5% perf regression
+  min_test_coverage: 0.80         # Minimum 80% code coverage
+  
+  # Feature toggles
+  enable_fuzzing: true
+  enable_benchmarks: true
+  enable_miri: true               # Memory safety verification
+  enable_parity_tests: true       # C vs Rust output comparison
+  dry_run: false
+  
+  # Migration strategy
+  ffi_strategy: "incremental"     # "incremental" (module-by-module) or "big-bang"
+  
+  # Deployment
+  feature_flag_prefix: "rust_migration"
+  canary_percentage: 1            # Start at 1% traffic
+  rollback_on_error_rate: 0.001   # Rollback if error rate > 0.1%
+
+# ============================================================================
+# Agent Configuration
+# ============================================================================
+
+agents:
+  # LLM provider settings
+  llm:
+    provider: "anthropic"          # anthropic, openai, azure, local
+    model: "claude-sonnet-4-20250514"
+    temperature: 0.1               # Low for deterministic code generation
+    max_tokens: 8192
+    timeout_seconds: 120
+    rate_limit_rpm: 100            # Requests per minute budget
+    fallback_model: "claude-haiku-4-20250514"  # For simpler tasks
+    
+  # RAG (Retrieval-Augmented Generation) settings
+  rag:
+    enabled: true
+    vector_db: "chromadb"          # chromadb, pinecone, weaviate
+    collection: "c_to_rust_patterns"
+    embedding_model: "text-embedding-3-large"
+    top_k: 10                      # Similar patterns to retrieve
+    # Pre-loaded translation patterns for few-shot learning
+    pattern_sources:
+      - "patterns/microsoft_c_idioms.json"
+      - "patterns/rust_best_practices.json"
+      - "patterns/ffi_examples.json"
+
+  # Individual agent settings
+  analysis:
+    dependency_mapper:
+      use_tree_sitter: true        # AST parsing for accuracy
+      include_transitive: true     # Map transitive dependencies
+    unsafe_detector:
+      severity_threshold: "medium" # Report medium+ findings
+      check_ub: true               # Check for undefined behavior
+    complexity_scorer:
+      weights:                     # Custom scoring weights
+        pointer_depth: 0.15
+        unsafe_density: 0.20
+        concurrency: 0.15
+        platform_specific: 0.12
+
+  translation:
+    syntax_translator:
+      max_function_size: 200       # Split functions larger than this
+      preserve_comments: true
+      add_documentation: true
+      unwrap_policy: "forbid"      # never generate unwrap()
+    memory_model:
+      prefer_borrows: true         # &T over T where possible
+      minimize_clone: true
+      arc_threshold: 3             # Use Arc if shared by 3+ owners
+    ffi_bridge:
+      panic_safety: "catch_unwind" # Always wrap in catch_unwind
+      null_checks: true            # Always check pointers for null
+
+  validation:
+    compiler:
+      edition: "2024"
+      deny_warnings: true          # -D warnings
+      extra_lints: ["clippy::all", "clippy::pedantic"]
+    test_generator:
+      min_tests_per_function: 3    # At least 3 tests per public fn
+      property_tests: true
+      parity_tests: true
+    fuzzer:
+      duration_seconds: 300        # 5 minutes per target
+      max_input_length: 4096
+      corpus_dir: "./fuzz/corpus"
+    benchmark:
+      warmup_iterations: 100
+      measurement_iterations: 1000
+      compare_with_c: true
+
+# ============================================================================
+# Infrastructure
+# ============================================================================
+
+infrastructure:
+  # Message bus for agent communication
+  message_bus:
+    type: "redis"                  # redis, nats, kafka
+    url: "redis://localhost:6379"
+    max_queue_depth: 10000
+    
+  # State persistence
+  state_store:
+    type: "postgresql"
+    connection_string: "${DATABASE_URL}"
+    
+  # Artifact storage (translated code, test results)
+  artifact_store:
+    type: "s3"
+    bucket: "migration-artifacts"
+    region: "us-west-2"
+    
+  # Observability
+  observability:
+    tracing:
+      enabled: true
+      exporter: "otlp"            # OpenTelemetry
+      endpoint: "http://localhost:4317"
+    metrics:
+      enabled: true
+      exporter: "prometheus"
+      port: 9090
+    logging:
+      level: "info"
+      format: "json"
+      
+  # Sandbox for compilation (isolated execution)
+  sandbox:
+    type: "container"              # container, wasm, vm
+    image: "rust:1.82-bookworm"
+    memory_limit: "4Gi"
+    cpu_limit: "2"
+    timeout_seconds: 300
+
+# ============================================================================
+# Notifications & Human-in-the-Loop
+# ============================================================================
+
+notifications:
+  # When to notify humans
+  on_human_review_needed:
+    channels: ["slack", "email"]
+    slack_channel: "#rust-migration"
+    
+  on_pipeline_failure:
+    channels: ["pagerduty"]
+    severity: "high"
+    
+  on_phase_complete:
+    channels: ["slack"]
+    slack_channel: "#rust-migration"
+
+  # Human review interface
+  review:
+    tool: "github_pr"              # Create PR for each translated module
+    auto_assign_reviewers: true
+    reviewer_pool:
+      - "rust-team"
+      - "original-c-authors"       # People who wrote the C code
+    approval_count: 2              # Require 2 approvals
+    max_review_wait_hours: 72      # Escalate after 3 days
